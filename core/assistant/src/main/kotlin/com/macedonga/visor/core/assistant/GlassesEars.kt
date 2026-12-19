@@ -397,6 +397,10 @@ internal class MicOpusDecoder(private val onProblem: (String) -> Unit) {
     private var odd: ByteArray? = null
     private var formatSaid = false
     private var dropped = 0
+
+    // Whether each packet holds two streams, known once the first few have been looked at; they wait in [first].
+    private var twoStreams: Boolean? = null
+    private val first = ArrayList<Pair<ByteArray, Long>>()
     @Volatile
     private var closed = false
 
@@ -464,6 +468,23 @@ internal class MicOpusDecoder(private val onProblem: (String) -> Unit) {
     }
 
     private fun decodePacket(packet: ByteArray, ms: Long, onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        if (twoStreams != null) return decodeStream(packet, ms, onSamples)
+        first += packet to ms
+        if (first.size == PROBE) settle(onSamples)
+    }
+
+    /** One packet can look like two streams by chance, [PROBE] in a row cannot. */
+    private fun settle(onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        val two = first.isNotEmpty() && first.all { leadStream(it.first) != null }
+        twoStreams = two
+        if (two) onProblem("the glasses send two microphones in each packet; hearing the first")
+        first.forEach { (packet, ms) -> decodeStream(packet, ms, onSamples) }
+        first.clear()
+    }
+
+    private fun decodeStream(whole: ByteArray, ms: Long, onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
+        // Read as one stream, a packet of two is noise.
+        val packet = if (twoStreams == true) leadStream(whole) ?: return else whole
         var t = ms
         runCatching {
             codec.decode16k(packet, ms * 1000, info, onDropped = { dropped++ }).forEach {
@@ -484,6 +505,7 @@ internal class MicOpusDecoder(private val onProblem: (String) -> Unit) {
     @Synchronized
     fun drain(onSamples: (samples: ShortArray, clockMs: Long) -> Unit) {
         if (closed) return
+        if (twoStreams == null) settle(onSamples)
         var t = clockMs
         runCatching {
             val i = codec.dequeueInputBuffer(2_000)
@@ -522,7 +544,24 @@ internal class MicOpusDecoder(private val onProblem: (String) -> Unit) {
     private companion object {
         // A grouped record's head after its length: the time and five bytes not decoded yet.
         const val GROUP_HEAD = 9
+        const val PROBE = 5
     }
+}
+
+/**
+ * The first stream of an Opus packet that holds two, as a Gen 1 sends its microphones (firmware 109): the first is
+ * self-delimited, its length after its TOC byte (RFC 6716, appendix B), and the second follows with a TOC of its own.
+ * Null when [packet] is not two mono streams of one frame each, equally long.
+ */
+internal fun leadStream(packet: ByteArray): ByteArray? {
+    fun at(i: Int) = packet[i].toInt() and 0xFF
+    if (packet.size < 4 || at(0) and 7 != 0) return null
+    val long = at(1) >= 252
+    val from = if (long) 3 else 2
+    val end = from + if (long) at(1) + 4 * at(2) else at(1)
+    if (end >= packet.size || at(end) and 7 != 0) return null
+    if (opusDurationUs(packet) != opusDurationUs(byteArrayOf(packet[end]))) return null
+    return byteArrayOf(packet[0]) + packet.copyOfRange(from, end)
 }
 
 /** A recogniser language tag with a region, which the on-device models need. */
